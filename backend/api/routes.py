@@ -1,115 +1,145 @@
-"""
-Auto-Patent Architect - API Routes
-完整的专利生成管道、SSE 流式端点、文件下载
-"""
+"""API routes for uploads, streaming progress, and generated downloads."""
+from __future__ import annotations
+
 import asyncio
 import json
 import os
-import shutil
-import uuid
 import traceback
+import uuid
+import zipfile
+from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, UploadFile, File, Form, BackgroundTasks, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse, Response
+from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from services.pdf_parser import parse_pdf
+from services.doc_generator import generator
 from services.llm_engine import (
+    parse_figure_prompts,
     step_1_basic_structure,
     step_2_embodiments,
     step_3_claims,
     step_4_abstract,
     step_5_visual_prompts,
     step_6_generate_figure,
-    parse_figure_prompts,
-    collect_completion,
-    MODEL_GEMINI_PRO,
 )
-from services.doc_generator import generator
+from services.model_config import ModelConfig, resolve_model_config
+from services.pdf_parser import parse_pdf
+
 
 router = APIRouter()
 
-# ==================== In-Memory State ====================
-# task_id -> { status, step, step_label, content, error, files, api_key, ... }
-tasks: dict = {}
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+TEMP_DIR = BACKEND_ROOT / "temp"
+OUTPUT_DIR = BACKEND_ROOT / "output"
+SAMPLES_DIR = BACKEND_ROOT / "samples"
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+ALLOWED_SAMPLE_EXTS = {".docx", ".doc", ".pdf", ".txt"}
+
+for directory in (TEMP_DIR, OUTPUT_DIR, SAMPLES_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
+
+# task_id -> task state. This is intentionally in-memory for a local open-source tool.
+tasks: dict[str, dict] = {}
 
 
-# ==================== Models ====================
 class ConfigPayload(BaseModel):
     api_key: str
 
 
-# ==================== Endpoints ====================
-
 @router.post("/config")
-async def set_config(payload: ConfigPayload):
-    """前端传入 OpenRouter API Key（仅存内存，不持久化）"""
-    global _current_api_key
-    _current_api_key = payload.api_key
-    return {"message": "API Key 已配置"}
-
-_current_api_key: str = ""
+async def set_config(_: ConfigPayload):
+    """Compatibility endpoint. Upload now carries per-task model config."""
+    return {
+        "message": "配置端点仍可访问；当前版本会在上传任务时携带 API Key 和模型配置。",
+        "deprecated": True,
+    }
 
 
 @router.post("/upload")
 async def upload_pdf(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(None),
     spec_sample: Optional[UploadFile] = File(None),
     claims_sample: Optional[UploadFile] = File(None),
     abstract_sample: Optional[UploadFile] = File(None),
+    provider_id: str = Form("dmxapi-cn"),
+    api_key: str = Form(""),
+    base_url: str = Form(""),
+    text_model: str = Form(""),
+    visual_model: str = Form(""),
+    enable_figures: str = Form("false"),
+    image_model: str = Form(""),
+    image_mode: str = Form(""),
 ):
-    """
-    上传论文 PDF 和可选范本文件，启动后台专利生成管道
-    """
+    """Upload a paper PDF, optional samples, and task-scoped model configuration."""
+    try:
+        model_config = resolve_model_config(
+            provider_id=provider_id,
+            api_key=api_key,
+            base_url=base_url,
+            text_model=text_model,
+            visual_model=visual_model,
+            enable_figures=enable_figures,
+            image_model=image_model,
+            image_mode=image_mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if file is None:
+        raise HTTPException(status_code=400, detail="请上传论文 PDF 文件。")
+
+    _validate_upload_name(file, required_ext=".pdf", label="论文原文")
+
     task_id = str(uuid.uuid4())
-    task_dir = os.path.join("output", task_id)
-    os.makedirs(task_dir, exist_ok=True)
+    task_dir = OUTPUT_DIR / task_id
+    task_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save uploaded PDF
-    pdf_path = os.path.join("temp", f"{task_id}.pdf")
-    with open(pdf_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    pdf_path = TEMP_DIR / f"{task_id}.pdf"
+    await _save_upload(file, pdf_path, label="论文原文")
 
-    # Save sample files if provided
-    samples = {}
+    samples: dict[str, str] = {}
     for name, upload in [
         ("spec_sample", spec_sample),
         ("claims_sample", claims_sample),
         ("abstract_sample", abstract_sample),
     ]:
         if upload:
-            ext = os.path.splitext(upload.filename or ".txt")[1]
-            sample_path = os.path.join("samples", f"{task_id}_{name}{ext}")
-            content = await upload.read()
-            with open(sample_path, "wb") as f:
-                f.write(content)
-            samples[name] = sample_path
+            _validate_sample_upload(upload)
+            ext = Path(upload.filename or ".txt").suffix.lower() or ".txt"
+            sample_path = SAMPLES_DIR / f"{task_id}_{name}{ext}"
+            await _save_upload(upload, sample_path, label="范本文件")
+            samples[name] = str(sample_path)
 
-    # Initialize task state
     tasks[task_id] = {
         "status": "queued",
         "step": "0",
         "step_label": "排队中",
         "content": "",
         "error": "",
-        "pdf_path": pdf_path,
-        "task_dir": task_dir,
+        "warnings": [],
+        "pdf_path": str(pdf_path),
+        "task_dir": str(task_dir),
         "samples": samples,
-        "api_key": _current_api_key,
+        "model_config": model_config,
         "files": {},
-        "figures": [],       # 附图路径列表
-        "stream_chunks": [],  # SSE chunks buffer
+        "figures": [],
+        "stream_chunks": [],
     }
 
     background_tasks.add_task(process_patent_pipeline, task_id)
-    return {"task_id": task_id}
+    return {
+        "task_id": task_id,
+        "figures_enabled": model_config.enable_figures,
+        "provider": model_config.provider_id,
+    }
 
 
 @router.get("/status/{task_id}")
 async def get_status(task_id: str):
-    """获取任务状态"""
     if task_id not in tasks:
         raise HTTPException(status_code=404, detail="任务不存在")
     t = tasks[task_id]
@@ -119,14 +149,15 @@ async def get_status(task_id: str):
         "step": t["step"],
         "step_label": t["step_label"],
         "error": t["error"],
+        "warnings": t.get("warnings", []),
         "files": t["files"],
         "figures": len(t.get("figures", [])),
+        "figures_enabled": t["model_config"].enable_figures,
     }
 
 
 @router.get("/stream/{task_id}")
 async def stream_output(task_id: str):
-    """SSE 流式端点 - 实时推送内容生成进度"""
     if task_id not in tasks:
         raise HTTPException(status_code=404, detail="任务不存在")
 
@@ -140,7 +171,6 @@ async def stream_output(task_id: str):
             if not t:
                 break
 
-            # Send new chunks
             chunks = t["stream_chunks"]
             if last_index < len(chunks):
                 for i in range(last_index, len(chunks)):
@@ -149,19 +179,19 @@ async def stream_output(task_id: str):
                 last_index = len(chunks)
                 last_heartbeat = asyncio.get_event_loop().time()
 
-            # Check if done
             if t["status"] in ("completed", "failed"):
                 final = {
                     "type": "done",
                     "status": t["status"],
                     "files": t["files"],
                     "figures": len(t.get("figures", [])),
+                    "figures_enabled": t["model_config"].enable_figures,
+                    "warnings": t.get("warnings", []),
                     "error": t["error"],
                 }
                 yield f"data: {json.dumps(final, ensure_ascii=False)}\n\n"
                 break
 
-            # 心跳保活
             now = asyncio.get_event_loop().time()
             if now - last_heartbeat >= heartbeat_interval:
                 yield ": heartbeat\n\n"
@@ -180,32 +210,69 @@ async def stream_output(task_id: str):
     )
 
 
+@router.get("/download/{task_id}/bundle")
+async def download_bundle(task_id: str):
+    if task_id not in tasks:
+        raise HTTPException(status_code=404, detail="任务不存在")
+
+    t = tasks[task_id]
+    task_dir = Path(t["task_dir"])
+    bundle_path = task_dir / "Paper2Patent-交付文件.zip"
+
+    entries: list[tuple[str, Path]] = []
+    filename_map = {
+        "specification": "说明书.docx",
+        "claims": "权利要求书.docx",
+        "abstract": "说明书摘要.docx",
+        "visual_prompts": "附图提示词.txt",
+    }
+
+    for key, stored_path in t["files"].items():
+        path = Path(stored_path)
+        if path.exists():
+            entries.append((filename_map.get(key, path.name), path))
+
+    for idx, stored_path in enumerate(t.get("figures", []), start=1):
+        path = Path(stored_path)
+        if path.exists():
+            entries.append((f"图{idx}.png", path))
+
+    if not entries:
+        raise HTTPException(status_code=404, detail="暂无可打包下载的文件。")
+
+    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, path in entries:
+            zf.write(path, arcname)
+
+    return FileResponse(
+        path=str(bundle_path),
+        filename="Paper2Patent-交付文件.zip",
+        media_type="application/zip",
+    )
+
+
 @router.get("/download/{task_id}/{doc_type}")
 async def download_doc(task_id: str, doc_type: str):
-    """下载生成的文档"""
     if task_id not in tasks:
         raise HTTPException(status_code=404, detail="任务不存在")
 
     t = tasks[task_id]
     file_path = t["files"].get(doc_type)
-    if not file_path or not os.path.exists(file_path):
+    if not file_path or not Path(file_path).exists():
         raise HTTPException(status_code=404, detail=f"文件 {doc_type} 尚未生成")
 
     filename_map = {
-        "specification": "说明书.docx",
-        "claims": "权利要求书.docx",
-        "abstract": "说明书摘要.docx",
+        "specification": ("说明书.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "claims": ("权利要求书.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "abstract": ("说明书摘要.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "visual_prompts": ("附图提示词.txt", "text/plain; charset=utf-8"),
     }
-    return FileResponse(
-        path=file_path,
-        filename=filename_map.get(doc_type, f"{doc_type}.docx"),
-        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    )
+    filename, media_type = filename_map.get(doc_type, (f"{doc_type}.docx", "application/octet-stream"))
+    return FileResponse(path=file_path, filename=filename, media_type=media_type)
 
 
 @router.get("/image/{task_id}/{index}")
 async def get_figure_image(task_id: str, index: int):
-    """获取生成的附图"""
     if task_id not in tasks:
         raise HTTPException(status_code=404, detail="任务不存在")
 
@@ -213,33 +280,56 @@ async def get_figure_image(task_id: str, index: int):
     if index < 0 or index >= len(figures):
         raise HTTPException(status_code=404, detail=f"附图 {index} 不存在")
 
-    fig_path = figures[index]
-    if not os.path.exists(fig_path):
+    fig_path = Path(figures[index])
+    if not fig_path.exists():
         raise HTTPException(status_code=404, detail="附图文件不存在")
 
-    return FileResponse(
-        path=fig_path,
-        media_type="image/png",
-        filename=f"图{index + 1}.png",
-    )
+    return FileResponse(path=str(fig_path), media_type="image/png", filename=f"图{index + 1}.png")
 
 
-# ==================== Pipeline ====================
+def _validate_upload_name(upload: UploadFile, *, required_ext: str, label: str) -> None:
+    filename = upload.filename or ""
+    if Path(filename).suffix.lower() != required_ext:
+        raise HTTPException(status_code=400, detail=f"{label} 必须是 {required_ext} 文件。")
+
+
+def _validate_sample_upload(upload: UploadFile) -> None:
+    filename = upload.filename or ""
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ALLOWED_SAMPLE_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"范本文件仅支持 {', '.join(sorted(ALLOWED_SAMPLE_EXTS))}。",
+        )
+
+
+async def _save_upload(upload: UploadFile, path: Path, *, label: str) -> None:
+    data = await upload.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail=f"{label} 超过 {MAX_UPLOAD_MB}MB 限制。")
+    if not data:
+        raise HTTPException(status_code=400, detail=f"{label} 为空文件。")
+    path.write_bytes(data)
+
 
 def _push_chunk(task_id: str, chunk_type: str, **kwargs):
-    """向 SSE 缓冲区推送一条消息"""
     if task_id in tasks:
         msg = {"type": chunk_type, **kwargs}
         tasks[task_id]["stream_chunks"].append(msg)
 
 
 def _push_log(task_id: str, message: str):
-    """推送日志消息到 SSE"""
     _push_chunk(task_id, "log", message=message)
 
 
+def _push_warning(task_id: str, message: str):
+    if task_id in tasks:
+        tasks[task_id].setdefault("warnings", []).append(message)
+    _push_chunk(task_id, "warning", message=message)
+    _push_log(task_id, f"警告: {message}")
+
+
 def _update_step(task_id: str, step: str, label: str):
-    """更新任务步骤"""
     if task_id in tasks:
         tasks[task_id]["step"] = step
         tasks[task_id]["step_label"] = label
@@ -248,7 +338,6 @@ def _update_step(task_id: str, step: str, label: str):
 
 
 async def _collect_stream(task_id: str, gen, step_id: str):
-    """从异步生成器收集内容，同时推送 SSE"""
     full_text = []
     async for chunk in gen:
         full_text.append(chunk)
@@ -256,171 +345,123 @@ async def _collect_stream(task_id: str, gen, step_id: str):
     return "".join(full_text)
 
 
+async def _read_sample(path: str) -> str:
+    sample_path = Path(path)
+    if sample_path.suffix.lower() in {".docx", ".doc"}:
+        from docx import Document as DocxDocument
+
+        doc = DocxDocument(path)
+        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    if sample_path.suffix.lower() == ".pdf":
+        return await parse_pdf(path)
+
+    for enc in ["utf-8", "gbk", "gb2312", "latin-1"]:
+        try:
+            return sample_path.read_text(encoding=enc)
+        except UnicodeDecodeError:
+            continue
+    return sample_path.read_text(encoding="utf-8", errors="ignore")
+
+
 async def process_patent_pipeline(task_id: str):
-    """完整的专利生成管道"""
     t = tasks[task_id]
-    api_key = t["api_key"]
-    task_dir = t["task_dir"]
+    model_config: ModelConfig = t["model_config"]
+    task_dir = Path(t["task_dir"])
     samples = t["samples"]
 
     try:
         t["status"] = "processing"
-        _push_log(task_id, "管道启动")
+        _push_log(task_id, f"管道启动，模型来源: {model_config.provider_label}")
+        _push_log(task_id, f"Base URL: {model_config.base_url}")
 
-        # ===== Step 0: PDF 解析 =====
         _update_step(task_id, "0", "PDF 预处理")
         _push_log(task_id, f"开始解析 PDF: {t['pdf_path']}")
         pdf_text = await parse_pdf(t["pdf_path"])
         _push_chunk(task_id, "content", step="0", text=f"PDF 解析完成，共 {len(pdf_text)} 字符\n")
         _push_log(task_id, f"PDF 解析完成，提取 {len(pdf_text)} 字符")
 
-        # 读取范本（如有）
-        def _read_sample(path: str) -> str:
-            """读取范本文件，支持 .docx 和纯文本"""
-            if path.endswith((".docx", ".doc")):
-                from docx import Document as DocxDocument
-                doc = DocxDocument(path)
-                return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-            else:
-                for enc in ["utf-8", "gbk", "gb2312", "latin-1"]:
-                    try:
-                        with open(path, "r", encoding=enc) as f:
-                            return f.read()
-                    except (UnicodeDecodeError, LookupError):
-                        continue
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    return f.read()
-
         spec_sample_text = ""
         claims_sample_text = ""
         abstract_sample_text = ""
 
         if "spec_sample" in samples:
-            spec_sample_text = _read_sample(samples["spec_sample"])
+            spec_sample_text = await _read_sample(samples["spec_sample"])
             _push_log(task_id, f"已读取说明书范本: {len(spec_sample_text)} 字符")
         if "claims_sample" in samples:
-            claims_sample_text = _read_sample(samples["claims_sample"])
+            claims_sample_text = await _read_sample(samples["claims_sample"])
             _push_log(task_id, f"已读取权利要求书范本: {len(claims_sample_text)} 字符")
         if "abstract_sample" in samples:
-            abstract_sample_text = _read_sample(samples["abstract_sample"])
+            abstract_sample_text = await _read_sample(samples["abstract_sample"])
             _push_log(task_id, f"已读取说明书摘要范本: {len(abstract_sample_text)} 字符")
 
-        if not spec_sample_text:
-            spec_sample_text = "（无范本提供，请按照标准专利说明书格式撰写）"
-        if not claims_sample_text:
-            claims_sample_text = "（无范本提供，请按照标准权利要求书格式撰写）"
-        if not abstract_sample_text:
-            abstract_sample_text = "（无范本提供，请按照标准说明书摘要格式撰写）"
+        spec_sample_text = spec_sample_text or "（无范本提供，请按照标准专利说明书格式撰写）"
+        claims_sample_text = claims_sample_text or "（无范本提供，请按照标准权利要求书格式撰写）"
+        abstract_sample_text = abstract_sample_text or "（无范本提供，请按照标准说明书摘要格式撰写）"
 
-        # ===== Step 1: 基础构建 =====
         _update_step(task_id, "1", "基础构建与术语锁定")
-        _push_log(task_id, f"调用模型: google/gemini-3-pro-preview")
+        _push_log(task_id, f"调用文本模型: {model_config.text_model}")
         doc_part_1 = await _collect_stream(
             task_id,
-            step_1_basic_structure(pdf_text, spec_sample_text, api_key),
+            step_1_basic_structure(pdf_text, spec_sample_text, model_config),
             "1",
         )
         _push_log(task_id, f"Step 1 完成，生成 {len(doc_part_1)} 字符")
 
         terms = doc_part_1[:500]
 
-        # ===== Step 2: 具体实施例 =====
         _update_step(task_id, "2", "实施例深度撰写")
-        _push_log(task_id, f"调用模型: google/gemini-3-pro-preview")
+        _push_log(task_id, f"调用文本模型: {model_config.text_model}")
         doc_part_2 = await _collect_stream(
             task_id,
-            step_2_embodiments(doc_part_1, terms, spec_sample_text, api_key),
+            step_2_embodiments(doc_part_1, terms, spec_sample_text, model_config),
             "2",
         )
         _push_log(task_id, f"Step 2 完成，生成 {len(doc_part_2)} 字符")
 
         full_spec = doc_part_1 + "\n\n具体实施方式\n\n" + doc_part_2
 
-        # 生成说明书 .docx
         spec_title = full_spec.split("\n")[0][:25] if full_spec else "发明专利说明书"
-        spec_path = os.path.join(task_dir, "说明书.docx")
-        generator.generate_specification(spec_title, full_spec, spec_path)
-        t["files"]["specification"] = spec_path
+        spec_path = task_dir / "说明书.docx"
+        generator.generate_specification(spec_title, full_spec, str(spec_path))
+        t["files"]["specification"] = str(spec_path)
         _push_chunk(task_id, "file_ready", doc_type="specification")
         _push_log(task_id, f"说明书已保存: {spec_path}")
 
-        # ===== Step 3: 权利要求书 =====
         _update_step(task_id, "3", "权利要求书生成")
-        _push_log(task_id, f"调用模型: google/gemini-3-pro-preview")
+        _push_log(task_id, f"调用文本模型: {model_config.text_model}")
         claims_text = await _collect_stream(
             task_id,
-            step_3_claims(full_spec, claims_sample_text, api_key),
+            step_3_claims(full_spec, claims_sample_text, model_config),
             "3",
         )
         _push_log(task_id, f"Step 3 完成，生成 {len(claims_text)} 字符")
 
-        claims_path = os.path.join(task_dir, "权利要求书.docx")
-        generator.generate_claims(claims_text, claims_path)
-        t["files"]["claims"] = claims_path
+        claims_path = task_dir / "权利要求书.docx"
+        generator.generate_claims(claims_text, str(claims_path))
+        t["files"]["claims"] = str(claims_path)
         _push_chunk(task_id, "file_ready", doc_type="claims")
         _push_log(task_id, f"权利要求书已保存: {claims_path}")
 
-        # ===== Step 4: 说明书摘要 =====
         _update_step(task_id, "4", "说明书摘要生成")
-        _push_log(task_id, f"调用模型: google/gemini-3-pro-preview")
+        _push_log(task_id, f"调用文本模型: {model_config.text_model}")
         abstract_text = await _collect_stream(
             task_id,
-            step_4_abstract(full_spec, abstract_sample_text, api_key),
+            step_4_abstract(full_spec, abstract_sample_text, model_config),
             "4",
         )
         _push_log(task_id, f"Step 4 完成，生成 {len(abstract_text)} 字符")
 
-        abstract_path = os.path.join(task_dir, "说明书摘要.docx")
-        generator.generate_abstract(abstract_text, abstract_path)
-        t["files"]["abstract"] = abstract_path
+        abstract_path = task_dir / "说明书摘要.docx"
+        generator.generate_abstract(abstract_text, str(abstract_path))
+        t["files"]["abstract"] = str(abstract_path)
         _push_chunk(task_id, "file_ready", doc_type="abstract")
         _push_log(task_id, f"说明书摘要已保存: {abstract_path}")
 
-        # ===== Step 5: 附图提示词 =====
-        _update_step(task_id, "5", "附图提示词生成")
-        _push_log(task_id, f"调用模型: openai/gpt-5.2")
-        visual_prompts = await _collect_stream(
-            task_id,
-            step_5_visual_prompts(full_spec, 5, api_key),
-            "5",
-        )
-        _push_log(task_id, f"Step 5 完成，生成 {len(visual_prompts)} 字符")
+        if model_config.enable_figures:
+            await _run_optional_figure_pipeline(task_id, full_spec, model_config, task_dir)
+        else:
+            _push_log(task_id, "未启用附图生成，文书生成后直接完成。")
 
-        # Save prompts as text file
-        prompts_path = os.path.join(task_dir, "附图提示词.txt")
-        with open(prompts_path, "w", encoding="utf-8") as f:
-            f.write(visual_prompts)
-        t["files"]["visual_prompts"] = prompts_path
-
-        # ===== Step 6: 附图生成 =====
-        _update_step(task_id, "6", "附图生成")
-        _push_log(task_id, f"调用模型: google/gemini-3-pro-image-preview")
-
-        figure_prompts = parse_figure_prompts(visual_prompts)
-        _push_log(task_id, f"解析出 {len(figure_prompts)} 张附图提示词")
-
-        for i, fig_prompt in enumerate(figure_prompts):
-            _push_log(task_id, f"正在生成图 {i + 1}/{len(figure_prompts)}...")
-            _push_chunk(task_id, "content", step="6",
-                        text=f"\n正在生成 图{i + 1}/{len(figure_prompts)}...\n")
-
-            img_data = await step_6_generate_figure(fig_prompt, i, api_key)
-
-            if img_data:
-                fig_path = os.path.join(task_dir, f"图{i + 1}.png")
-                with open(fig_path, "wb") as f:
-                    f.write(img_data)
-                t["figures"].append(fig_path)
-                _push_chunk(task_id, "figure_ready", index=i, total=len(figure_prompts))
-                _push_log(task_id, f"图 {i + 1} 生成成功，保存至 {fig_path}")
-            else:
-                _push_log(task_id, f"图 {i + 1} 生成失败，跳过")
-                _push_chunk(task_id, "content", step="6",
-                            text=f"  ⚠ 图{i + 1} 生成失败\n")
-
-        _push_log(task_id, f"附图生成完毕，共 {len(t['figures'])} 张")
-
-        # ===== Done =====
         t["status"] = "completed"
         t["step_label"] = "全部完成"
         _push_log(task_id, "管道执行完毕")
@@ -431,3 +472,48 @@ async def process_patent_pipeline(task_id: str):
         _push_chunk(task_id, "error", message=str(e))
         _push_log(task_id, f"管道异常: {str(e)}")
         traceback.print_exc()
+
+
+async def _run_optional_figure_pipeline(
+    task_id: str, full_spec: str, model_config: ModelConfig, task_dir: Path
+) -> None:
+    _update_step(task_id, "5", "附图提示词生成")
+    _push_log(task_id, f"调用附图提示词模型: {model_config.visual_model}")
+    visual_prompts = await _collect_stream(
+        task_id,
+        step_5_visual_prompts(full_spec, 5, model_config),
+        "5",
+    )
+    _push_log(task_id, f"Step 5 完成，生成 {len(visual_prompts)} 字符")
+
+    prompts_path = task_dir / "附图提示词.txt"
+    prompts_path.write_text(visual_prompts, encoding="utf-8")
+    tasks[task_id]["files"]["visual_prompts"] = str(prompts_path)
+    _push_chunk(task_id, "file_ready", doc_type="visual_prompts")
+
+    _update_step(task_id, "6", "附图生成")
+    _push_log(task_id, f"调用图片模型: {model_config.image_model} ({model_config.image_mode})")
+
+    figure_prompts = parse_figure_prompts(visual_prompts)
+    _push_log(task_id, f"解析出 {len(figure_prompts)} 张附图提示词")
+    if not figure_prompts:
+        _push_warning(task_id, "未解析到附图提示词，已跳过附图生成。")
+        return
+
+    for i, fig_prompt in enumerate(figure_prompts):
+        _push_log(task_id, f"正在生成图 {i + 1}/{len(figure_prompts)}...")
+        _push_chunk(task_id, "content", step="6", text=f"\n正在生成 图{i + 1}/{len(figure_prompts)}...\n")
+
+        img_data = await step_6_generate_figure(fig_prompt, i, model_config)
+
+        if img_data:
+            fig_path = task_dir / f"图{i + 1}.png"
+            fig_path.write_bytes(img_data)
+            tasks[task_id]["figures"].append(str(fig_path))
+            _push_chunk(task_id, "figure_ready", index=i, total=len(figure_prompts))
+            _push_log(task_id, f"图 {i + 1} 生成成功，保存至 {fig_path}")
+        else:
+            _push_warning(task_id, f"图 {i + 1} 生成失败，已跳过；文书文件仍可下载。")
+            _push_chunk(task_id, "content", step="6", text=f"  ⚠ 图{i + 1} 生成失败，已跳过\n")
+
+    _push_log(task_id, f"附图生成结束，共 {len(tasks[task_id]['figures'])} 张")

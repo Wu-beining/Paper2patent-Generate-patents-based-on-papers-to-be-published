@@ -2,27 +2,33 @@
 
 import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { FileText, Download, Package, Eye, Image, ChevronLeft, ChevronRight } from "lucide-react";
+import { FileText, Download, Package, Eye, Image as ImageIcon, ChevronLeft, ChevronRight } from "lucide-react";
 
 interface DownloadCenterProps {
     taskId: string;
     files: Record<string, string>;
     figureCount?: number;
+    figuresEnabled?: boolean;
 }
 
-const FILE_CONFIG = [
+const BASE_FILE_CONFIG = [
     { key: "specification", label: "说明书", desc: "发明专利说明书全文", icon: FileText, color: "from-blue-500 to-cyan-400" },
     { key: "claims", label: "权利要求书", desc: "独立权利要求与从属权利要求", icon: FileText, color: "from-violet-500 to-purple-400" },
     { key: "abstract", label: "说明书摘要", desc: "技术方案核心摘要", icon: FileText, color: "from-amber-500 to-orange-400" },
+];
+
+const FIGURE_FILE_CONFIG = [
     { key: "visual_prompts", label: "附图提示词", desc: "专利附图生成提示词", icon: Eye, color: "from-emerald-500 to-green-400" },
 ];
 
-const API_BASE = "http://localhost:8000/api";
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000/api";
 
-export default function DownloadCenter({ taskId, files, figureCount = 0 }: DownloadCenterProps) {
+export default function DownloadCenter({ taskId, files, figureCount = 0, figuresEnabled = false }: DownloadCenterProps) {
     const downloadUrl = (type: string) => `${API_BASE}/download/${taskId}/${type}`;
     const imageUrl = (idx: number) => `${API_BASE}/image/${taskId}/${idx}`;
-    const availableCount = FILE_CONFIG.filter(f => f.key in files).length;
+    const bundleUrl = `${API_BASE}/download/${taskId}/bundle`;
+    const fileConfig = figuresEnabled ? [...BASE_FILE_CONFIG, ...FIGURE_FILE_CONFIG] : BASE_FILE_CONFIG;
+    const availableCount = fileConfig.filter(f => f.key in files).length;
 
     const [currentFigure, setCurrentFigure] = useState(0);
 
@@ -30,7 +36,7 @@ export default function DownloadCenter({ taskId, files, figureCount = 0 }: Downl
         <div className="space-y-6">
             {/* File Cards */}
             <div className="space-y-3">
-                {FILE_CONFIG.map(({ key, label, desc, icon: Icon, color }, index) => {
+                {fileConfig.map(({ key, label, desc, icon: Icon, color }, index) => {
                     const ready = key in files;
                     return (
                         <motion.div
@@ -72,7 +78,7 @@ export default function DownloadCenter({ taskId, files, figureCount = 0 }: Downl
                 >
                     <div className="flex items-center gap-3 mb-5">
                         <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-pink-500 to-rose-400 flex items-center justify-center">
-                            <Image className="w-5 h-5 text-white" />
+                            <ImageIcon className="w-5 h-5 text-white" />
                         </div>
                         <div>
                             <h3 className="font-semibold text-[15px]">专利附图</h3>
@@ -162,25 +168,16 @@ export default function DownloadCenter({ taskId, files, figureCount = 0 }: Downl
                 animate={{ y: 0, opacity: 1 }}
                 transition={{ delay: 0.6 }}
             >
-                <button
-                    disabled={availableCount === 0}
-                    className="btn-primary w-full py-4 text-base flex items-center justify-center gap-3"
-                    onClick={() => {
-                        FILE_CONFIG.forEach(({ key }) => {
-                            if (key in files) {
-                                const a = document.createElement("a");
-                                a.href = downloadUrl(key);
-                                a.download = "";
-                                document.body.appendChild(a);
-                                a.click();
-                                document.body.removeChild(a);
-                            }
-                        });
-                    }}
+                <a
+                    href={bundleUrl}
+                    aria-disabled={availableCount === 0}
+                    className={`btn-primary w-full py-4 text-base flex items-center justify-center gap-3 ${
+                        availableCount === 0 ? "pointer-events-none opacity-40" : ""
+                    }`}
                 >
                     <Package className="w-5 h-5" />
-                    一键下载全部文档 ({availableCount} 份)
-                </button>
+                    打包下载全部文件 ({availableCount} 份)
+                </a>
             </motion.div>
         </div>
     );

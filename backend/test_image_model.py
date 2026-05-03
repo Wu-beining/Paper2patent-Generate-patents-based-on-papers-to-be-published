@@ -1,44 +1,56 @@
-"""测试 images 字段格式"""
+"""Manual image-generation probe for OpenAI-compatible providers."""
+from __future__ import annotations
+
+import argparse
 import asyncio
 import os
-import json
+from pathlib import Path
 
-api_key = os.environ.get("OPENROUTER_API_KEY", "")
-if not api_key:
-    print("请先设置 OPENROUTER_API_KEY 环境变量")
-    exit(1)
-os.environ["OPENROUTER_API_KEY"] = api_key
+from services.llm_engine import step_6_generate_figure
+from services.model_config import resolve_model_config
 
-from services.llm_engine import get_client, MODEL_IMAGE_GEN
 
-async def test():
-    client = get_client()
-    try:
-        response = await client.chat.completions.create(
-            model=MODEL_IMAGE_GEN,
-            messages=[{"role": "user", "content": "Draw a simple flowchart: Input -> Process -> Output. Black and white."}],
-            extra_body={"modalities": ["image", "text"]},
-        )
-        raw = response.model_dump()
-        msg = raw["choices"][0]["message"]
-        images = msg.get("images", [])
-        print(f"images count: {len(images)}")
-        
-        if images:
-            for i, img in enumerate(images):
-                if isinstance(img, str):
-                    print(f"  img[{i}] type=str, len={len(img)}, prefix: {img[:80]}")
-                elif isinstance(img, dict):
-                    print(f"  img[{i}] type=dict, keys={list(img.keys())}")
-                    for k, v in img.items():
-                        if isinstance(v, str) and len(v) > 100:
-                            print(f"    {k}: len={len(v)}, prefix={v[:80]}")
-                        else:
-                            print(f"    {k}: {str(v)[:100]}")
-                else:
-                    print(f"  img[{i}] type={type(img).__name__}")
-        
-    except Exception as e:
-        print(f"Error: {type(e).__name__}: {e}")
+def parse_args():
+    parser = argparse.ArgumentParser(description="Generate one sample image and save it locally.")
+    parser.add_argument("--provider", default=os.getenv("MODEL_PROVIDER", "dmxapi-cn"))
+    parser.add_argument("--api-key", default=os.getenv("DMXAPI_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("OPENROUTER_API_KEY") or "")
+    parser.add_argument("--base-url", default=os.getenv("MODEL_BASE_URL", ""))
+    parser.add_argument("--text-model", default=os.getenv("TEXT_MODEL", "gpt-4o-mini"))
+    parser.add_argument("--visual-model", default=os.getenv("VISUAL_MODEL", "gpt-4o-mini"))
+    parser.add_argument("--image-model", default=os.getenv("IMAGE_MODEL", "gpt-image-1"))
+    parser.add_argument("--image-mode", default=os.getenv("IMAGE_MODE", "images_generations"), choices=["images_generations", "chat_completions"])
+    parser.add_argument("--output", default="output/test-image.png")
+    return parser.parse_args()
 
-asyncio.run(test())
+
+async def main():
+    args = parse_args()
+    config = resolve_model_config(
+        provider_id=args.provider,
+        api_key=args.api_key,
+        base_url=args.base_url,
+        text_model=args.text_model,
+        visual_model=args.visual_model,
+        enable_figures=True,
+        image_model=args.image_model,
+        image_mode=args.image_mode,
+    )
+
+    data = await step_6_generate_figure(
+        "输入模块、处理模块、输出模块依次连接，使用黑白流程图和中文标签。",
+        0,
+        config,
+    )
+    if not data:
+        print("未获取到图片数据。请检查图片模型和 image_mode 是否匹配。")
+        return 1
+
+    path = Path(args.output)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    print(f"图片已保存: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))

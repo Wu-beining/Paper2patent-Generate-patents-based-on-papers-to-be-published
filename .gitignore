@@ -8,6 +8,9 @@ build/
 *.egg
 venv/
 .env
+.env.local
+frontend/.env.local
+backend/.env
 
 # Node / Next.js
 node_modules/
