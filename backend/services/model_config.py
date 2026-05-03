@@ -38,7 +38,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         id="dmxapi-cn",
         label="DMXAPI 国内线路",
         base_url="https://www.dmxapi.cn/v1",
-        default_text_model="gpt-4o-mini",
+        default_text_model="gpt-5.4",
         default_visual_model="gpt-4o-mini",
         default_image_model="gpt-image-1",
         default_image_mode="images_generations",
@@ -47,7 +47,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         id="dmxapi-com",
         label="DMXAPI 国际线路",
         base_url="https://www.dmxapi.com/v1",
-        default_text_model="gpt-4o-mini",
+        default_text_model="gpt-5.4",
         default_visual_model="gpt-4o-mini",
         default_image_model="gpt-image-1",
         default_image_mode="images_generations",
@@ -65,7 +65,7 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         id="openai",
         label="OpenAI 官方",
         base_url="https://api.openai.com/v1",
-        default_text_model="gpt-4o-mini",
+        default_text_model="gpt-5.4",
         default_visual_model="gpt-4o-mini",
         default_image_model="gpt-image-1",
         default_image_mode="images_generations",
@@ -133,7 +133,7 @@ def resolve_model_config(
     if not resolved_text_model:
         raise ValueError("文本模型不能为空。")
 
-    resolved_visual_model = (visual_model or resolved_text_model or default_visual_model).strip()
+    resolved_visual_model = (visual_model or default_visual_model or resolved_text_model).strip()
     figures_enabled = parse_bool(enable_figures, default=False)
     resolved_image_model = (image_model or default_image_model).strip()
 

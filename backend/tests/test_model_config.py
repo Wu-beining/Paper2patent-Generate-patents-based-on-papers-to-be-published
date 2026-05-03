@@ -16,7 +16,7 @@ class ModelConfigTests(unittest.TestCase):
 
         self.assertEqual(cfg.provider_id, "dmxapi-cn")
         self.assertEqual(cfg.base_url, "https://www.dmxapi.cn/v1")
-        self.assertEqual(cfg.text_model, "gpt-4o-mini")
+        self.assertEqual(cfg.text_model, "gpt-5.4")
         self.assertEqual(cfg.visual_model, "gpt-4o-mini")
         self.assertFalse(cfg.enable_figures)
         self.assertEqual(cfg.image_mode, "images_generations")

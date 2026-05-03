@@ -4,13 +4,17 @@ import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
     AlertTriangle,
+    Bot,
     CheckCircle2,
+    Cpu,
     FileText,
     FileUp,
     Key,
     Layers,
     Package,
+    Server,
     Settings2,
+    ShieldCheck,
     Sparkles,
     Terminal,
     Upload,
@@ -42,7 +46,7 @@ const PROVIDERS: ProviderPreset[] = [
         label: "DMXAPI 国内线路",
         help: "默认推荐，OpenAI 兼容格式",
         baseUrl: "https://www.dmxapi.cn/v1",
-        textModel: "gpt-4o-mini",
+        textModel: "gpt-5.4",
         visualModel: "gpt-4o-mini",
         imageModel: "gpt-image-1",
         imageMode: "images_generations",
@@ -52,7 +56,7 @@ const PROVIDERS: ProviderPreset[] = [
         label: "DMXAPI 国际线路",
         help: "海外网络可尝试",
         baseUrl: "https://www.dmxapi.com/v1",
-        textModel: "gpt-4o-mini",
+        textModel: "gpt-5.4",
         visualModel: "gpt-4o-mini",
         imageModel: "gpt-image-1",
         imageMode: "images_generations",
@@ -72,7 +76,7 @@ const PROVIDERS: ProviderPreset[] = [
         label: "OpenAI 官方",
         help: "直接使用 OpenAI API",
         baseUrl: "https://api.openai.com/v1",
-        textModel: "gpt-4o-mini",
+        textModel: "gpt-5.4",
         visualModel: "gpt-4o-mini",
         imageModel: "gpt-image-1",
         imageMode: "images_generations",
@@ -154,6 +158,14 @@ export default function Home() {
     const eventSourceRef = useRef<EventSource | null>(null);
 
     const selectedProvider = useMemo(() => providerById(providerId), [providerId]);
+    const selectedFilesCount = [pdfFile, specSample, claimsSample, abstractSample].filter(Boolean).length;
+    const readyItems = [
+        { label: "模型来源", ready: Boolean(providerId) },
+        { label: "API Key", ready: Boolean(apiKey.trim()) },
+        { label: "文书模型", ready: Boolean(textModel.trim()) },
+        { label: "论文 PDF", ready: Boolean(pdfFile) },
+        { label: "附图配置", ready: !enableFigures || (Boolean(visualModel.trim()) && Boolean(imageModel.trim())) },
+    ];
 
     const canStart =
         Boolean(apiKey.trim()) &&
@@ -340,77 +352,110 @@ export default function Home() {
 
             <AnimatePresence mode="wait">
                 {phase === "workspace" && (
-                    <motion.section
+                    <section
                         key="workspace"
-                        initial={{ opacity: 0, y: 16 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -16 }}
-                        transition={{ duration: 0.35 }}
-                        className="mx-auto flex w-full max-w-6xl flex-col gap-6"
+                        className="mx-auto flex w-full max-w-7xl flex-col gap-6"
                     >
-                        <header className="flex flex-col gap-3 pt-4 sm:flex-row sm:items-end sm:justify-between">
-                            <div>
-                                <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-white/60 px-3 py-1 text-xs text-[var(--text-secondary)] backdrop-blur dark:bg-zinc-900/50">
-                                    <Package className="h-3.5 w-3.5" />
-                                    开源本地版
+                        <header className="workspace-header">
+                            <div className="flex min-w-0 flex-col gap-5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <div className="inline-flex items-center gap-2 rounded-full border border-white/55 bg-white/70 px-3 py-1 text-xs font-medium text-[var(--text-secondary)] backdrop-blur dark:border-white/10 dark:bg-zinc-900/50">
+                                        <Package className="h-3.5 w-3.5" />
+                                        开源本地版
+                                    </div>
+                                    <div className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-medium text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-300">
+                                        <ShieldCheck className="h-3.5 w-3.5" />
+                                        Key 仅在本机任务内存中使用
+                                    </div>
                                 </div>
-                                <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">Paper2Patent 工作台</h1>
-                                <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--text-secondary)]">
-                                    上传论文 PDF，选择 OpenAI 兼容模型来源，在本机后端生成专利说明书、权利要求书和摘要。
-                                </p>
+                                <div>
+                                    <h1 className="text-4xl font-bold tracking-tight sm:text-5xl">Paper2Patent 工作台</h1>
+                                    <p className="mt-3 max-w-3xl text-sm leading-6 text-[var(--text-secondary)]">
+                                        将论文 PDF 转换为专利说明书、权利要求书和摘要。默认使用 DMXAPI + GPT-5.4，也可以接入 OpenRouter、OpenAI 或自定义兼容网关。
+                                    </p>
+                                </div>
+                                <div className="grid gap-3 sm:grid-cols-3">
+                                    <MetricCard icon={<Cpu className="h-4 w-4" />} label="文书模型" value={textModel || "未设置"} />
+                                    <MetricCard icon={<Server className="h-4 w-4" />} label="模型来源" value={selectedProvider.label} />
+                                    <MetricCard icon={<FileText className="h-4 w-4" />} label="已选文件" value={`${selectedFilesCount}/4`} />
+                                </div>
                             </div>
-                            <div className="rounded-2xl border border-[var(--border-subtle)] bg-white/60 px-4 py-3 text-xs text-[var(--text-secondary)] dark:bg-zinc-900/50">
-                                后端 API：{API_BASE}
+                            <div className="backend-card">
+                                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                                    <Server className="h-4 w-4 text-[var(--accent)]" />
+                                    后端连接
+                                </div>
+                                <p className="mt-2 break-all font-mono text-xs text-[var(--text-secondary)]">{API_BASE}</p>
                             </div>
                         </header>
 
-                        <div className="grid gap-6 lg:grid-cols-[1.05fr_0.95fr]">
-                            <section className="glass-card-static p-5 sm:p-6">
+                        <div className="grid gap-6 lg:grid-cols-[minmax(0,1.12fr)_minmax(340px,0.88fr)]">
+                            <section className="panel-surface p-5 sm:p-6">
                                 <PanelTitle
                                     icon={<Settings2 className="h-5 w-5 text-white" />}
-                                    title="模型来源"
-                                    subtitle="默认使用 DMXAPI，也可以切到 OpenRouter、OpenAI 或自定义网关"
+                                    title="模型与凭证"
+                                    subtitle="选择兼容服务、填入 API Key，并按需启用附图"
                                     color="from-blue-500 to-cyan-400"
                                 />
 
-                                <div className="mt-5 grid gap-4">
-                                    <label className="field-label">
-                                        模型来源
-                                        <select value={providerId} onChange={(e) => handleProviderChange(e.target.value)} className="field-input">
-                                            {PROVIDERS.map((provider) => (
-                                                <option key={provider.id} value={provider.id}>
-                                                    {provider.label}
-                                                </option>
-                                            ))}
-                                        </select>
-                                    </label>
-                                    <p className="text-xs text-[var(--text-secondary)]">{selectedProvider.help}</p>
-
-                                    <label className="field-label">
-                                        API Key
-                                        <div className="relative">
-                                            <Key className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-tertiary)]" />
-                                            <input
-                                                type="password"
-                                                value={apiKey}
-                                                onChange={(e) => setApiKey(e.target.value)}
-                                                placeholder="输入模型服务 API Key"
-                                                className="field-input pl-10"
-                                            />
+                                <div className="mt-5 space-y-5">
+                                    <div>
+                                        <div className="mb-2 flex items-center justify-between gap-3">
+                                            <p className="text-xs font-semibold text-[var(--text-secondary)]">模型来源</p>
+                                            <span className="rounded-full bg-[var(--accent-glow)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)]">
+                                                {selectedProvider.help}
+                                            </span>
                                         </div>
-                                    </label>
+                                        <div className="provider-grid">
+                                            {PROVIDERS.map((provider) => {
+                                                const active = providerId === provider.id;
+                                                return (
+                                                    <button
+                                                        key={provider.id}
+                                                        type="button"
+                                                        onClick={() => handleProviderChange(provider.id)}
+                                                        className={`provider-card ${active ? "provider-card-active" : ""}`}
+                                                    >
+                                                        <span className="flex items-center gap-2 text-sm font-semibold">
+                                                            <Bot className="h-4 w-4" />
+                                                            {provider.label}
+                                                        </span>
+                                                        <span className="mt-2 block truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                                                            {provider.baseUrl || "自定义 Base URL"}
+                                                        </span>
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                    </div>
 
-                                    {(providerId === "custom" || baseUrl) && (
+                                    <div className="grid gap-4 md:grid-cols-[1fr_1.2fr]">
                                         <label className="field-label">
-                                            Base URL
-                                            <input
-                                                value={baseUrl}
-                                                onChange={(e) => setBaseUrl(e.target.value)}
-                                                placeholder="https://www.dmxapi.cn/v1"
-                                                className="field-input"
-                                            />
+                                            API Key
+                                            <div className="relative">
+                                                <Key className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-tertiary)]" />
+                                                <input
+                                                    type="password"
+                                                    value={apiKey}
+                                                    onChange={(e) => setApiKey(e.target.value)}
+                                                    placeholder="输入模型服务 API Key"
+                                                    className="field-input pl-10"
+                                                />
+                                            </div>
                                         </label>
-                                    )}
+
+                                        {(providerId === "custom" || baseUrl) && (
+                                            <label className="field-label">
+                                                Base URL
+                                                <input
+                                                    value={baseUrl}
+                                                    onChange={(e) => setBaseUrl(e.target.value)}
+                                                    placeholder="https://www.dmxapi.cn/v1"
+                                                    className="field-input font-mono"
+                                                />
+                                            </label>
+                                        )}
+                                    </div>
 
                                     <div className="grid gap-4 sm:grid-cols-2">
                                         <label className="field-label">
@@ -418,8 +463,8 @@ export default function Home() {
                                             <input
                                                 value={textModel}
                                                 onChange={(e) => setTextModel(e.target.value)}
-                                                placeholder="gpt-4o-mini"
-                                                className="field-input"
+                                                placeholder="gpt-5.4"
+                                                className="field-input font-mono"
                                             />
                                         </label>
                                         <label className="field-label">
@@ -427,18 +472,23 @@ export default function Home() {
                                             <input
                                                 value={visualModel}
                                                 onChange={(e) => setVisualModel(e.target.value)}
-                                                placeholder={textModel || "gpt-4o-mini"}
-                                                className="field-input"
+                                                placeholder="gpt-4o-mini"
+                                                className="field-input font-mono"
                                                 disabled={!enableFigures}
                                             />
                                         </label>
                                     </div>
 
-                                    <label className="flex items-center justify-between gap-4 rounded-2xl border border-[var(--border-subtle)] bg-white/50 px-4 py-3 dark:bg-zinc-900/40">
-                                        <span>
-                                            <span className="block text-sm font-semibold">启用 AI 附图生成</span>
-                                            <span className="mt-1 block text-xs text-[var(--text-secondary)]">
-                                                关闭时只生成三份文书，运行门槛更低
+                                    <label className="feature-toggle">
+                                        <span className="flex items-center gap-3">
+                                            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/75 text-[var(--accent)] shadow-sm dark:bg-white/10">
+                                                <Sparkles className="h-5 w-5" />
+                                            </span>
+                                            <span>
+                                                <span className="block text-sm font-semibold">启用 AI 附图生成</span>
+                                                <span className="mt-1 block text-xs text-[var(--text-secondary)]">
+                                                    关闭时只生成三份文书，速度更快、依赖更少
+                                                </span>
                                             </span>
                                         </span>
                                         <input
@@ -453,14 +503,14 @@ export default function Home() {
                                     </label>
 
                                     {enableFigures && (
-                                        <div className="grid gap-4 rounded-2xl border border-[var(--border-subtle)] bg-white/40 p-4 dark:bg-zinc-900/30 sm:grid-cols-2">
+                                        <div className="subpanel-grid">
                                             <label className="field-label">
                                                 图片模型
                                                 <input
                                                     value={imageModel}
                                                     onChange={(e) => setImageModel(e.target.value)}
                                                     placeholder="gpt-image-1"
-                                                    className="field-input"
+                                                    className="field-input font-mono"
                                                 />
                                             </label>
                                             <label className="field-label">
@@ -479,7 +529,7 @@ export default function Home() {
                                 </div>
                             </section>
 
-                            <section className="glass-card-static p-5 sm:p-6">
+                            <section className="panel-surface p-5 sm:p-6">
                                 <PanelTitle
                                     icon={<Upload className="h-5 w-5 text-white" />}
                                     title="上传资源"
@@ -525,17 +575,14 @@ export default function Home() {
 
                         {error && <Notice tone="error" messages={[error]} />}
 
-                        <div className="glass-card-static flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
-                            <div className="flex items-center gap-3">
-                                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--accent-glow)]">
-                                    <Sparkles className="h-5 w-5 text-[var(--accent)]" />
-                                </div>
-                                <div>
-                                    <p className="text-sm font-semibold">准备生成</p>
-                                    <p className="text-xs text-[var(--text-secondary)]">
-                                        API Key 只发送到本机后端任务内存，不写入磁盘
-                                    </p>
-                                </div>
+                        <div className="launch-bar">
+                            <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-5">
+                                {readyItems.map((item) => (
+                                    <div key={item.label} className="ready-pill">
+                                        <span className={`ready-dot ${item.ready ? "ready-dot-on" : ""}`} />
+                                        <span className="truncate">{item.label}</span>
+                                    </div>
+                                ))}
                             </div>
                             <button
                                 onClick={handleStart}
@@ -552,9 +599,8 @@ export default function Home() {
                                 )}
                             </button>
                         </div>
-                    </motion.section>
+                    </section>
                 )}
-
                 {phase === "generating" && (
                     <motion.section
                         key="generating"
@@ -641,6 +687,20 @@ function PanelTitle({
             <div>
                 <h2 className="text-base font-semibold">{title}</h2>
                 <p className="mt-1 text-xs leading-5 text-[var(--text-secondary)]">{subtitle}</p>
+            </div>
+        </div>
+    );
+}
+
+function MetricCard({ icon, label, value }: { icon: ReactNode; label: string; value: string }) {
+    return (
+        <div className="metric-card">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/80 text-[var(--accent)] shadow-sm dark:bg-white/10">
+                {icon}
+            </div>
+            <div className="min-w-0">
+                <p className="text-[11px] font-medium text-[var(--text-tertiary)]">{label}</p>
+                <p className="truncate text-sm font-semibold text-[var(--text-primary)]">{value}</p>
             </div>
         </div>
     );

@@ -86,7 +86,7 @@ NEXT_PUBLIC_API_BASE=http://localhost:8000/api
 
 - 模型来源：`DMXAPI 国内线路`
 - Base URL：`https://www.dmxapi.cn/v1`
-- 文书模型：`gpt-4o-mini`
+- 文书模型：`gpt-5.4`
 - 附图提示词模型：`gpt-4o-mini`
 - 图片接口模式：`/v1/images/generations`
 
