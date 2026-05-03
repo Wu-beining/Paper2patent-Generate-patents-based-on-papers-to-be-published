@@ -19,10 +19,7 @@ Paper2Patent 是一个本地运行的论文到专利文书生成工具。你上�
 ## 界面预览
 
 <p align="center">
-  <img src="Fig1.png" alt="Paper2Patent 首页截图" width="90%" />
-</p>
-<p align="center">
-  <img src="Fig2.png" alt="Paper2Patent 生成看板截图" width="90%" />
+  <img src="Fig1.png" alt="Paper2Patent 工作台截图" width="90%" />
 </p>
 
 ## 技术栈
